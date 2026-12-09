@@ -133,6 +133,10 @@ proptest! {
         let prepared = pk.prepare_pubkey();
         prop_assert!(prepared.validate(),
             "prepared pubkey from prepare_pubkey() should always validate");
+        let runtime_prepared = pk.try_prepare_pubkey()
+            .expect("try_prepare_pubkey should succeed for valid pubkey");
+        prop_assert_eq!(runtime_prepared.as_bytes(), prepared.as_bytes(),
+            "try_prepare_pubkey must match const prepare_pubkey");
     }
 
     /// try_from_slice rejects out-of-range coefficients.
@@ -148,6 +152,20 @@ proptest! {
         let result = crate::Falcon512PreparedPubkey::<false>::try_from_slice(&data);
         prop_assert!(result.is_err(),
             "try_from_slice should reject coeff {} at pos {}", coeff, pos);
+    }
+
+    /// TryFrom<&[u8]> rejects out-of-range coefficients.
+    #[test]
+    fn try_from_rejects_bad_coeff(
+        pos in 0usize..512usize,
+        coeff in 12289u16..=u16::MAX,
+    ) {
+        let mut data = vec![0u8; crate::FALCON_512_PREPARED_PUBKEY_LEN];
+        data[2 * pos] = (coeff & 0xFF) as u8;
+        data[2 * pos + 1] = (coeff >> 8) as u8;
+        let result = crate::Falcon512PreparedPubkey::<false>::try_from(data.as_slice());
+        prop_assert!(result.is_err(),
+            "TryFrom<&[u8]> should reject coeff {} at pos {}", coeff, pos);
     }
 }
 

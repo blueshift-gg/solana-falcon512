@@ -227,7 +227,7 @@ impl<const TURBO: bool> Falcon512Pubkey<TURBO> {
             "non-zero trailing bits in pubkey",
         );
 
-        ntt::ntt(&mut h);
+        ntt::ntt_unreduced(&mut h);
         // Pre-multiply each NTT coefficient by N_INV. This folds the `1/N`
         // scaling that the inverse NTT would otherwise need at runtime
         // directly into the prepared pubkey — at compile time, free. After
@@ -268,19 +268,21 @@ impl<const TURBO: bool> Falcon512Pubkey<TURBO> {
             return Err(ProgramError::InvalidArgument);
         }
 
-        let mut h = [0u32; N];
-        if !codec::decode_pubkey_u32(&bytes[1..], &mut h) {
+        use core::mem::MaybeUninit;
+        let mut h_buf = [MaybeUninit::<u32>::uninit(); N];
+        // SAFETY: `decode_pubkey_u32` writes every slot `0..N` before
+        // returning `true`, and never reads from `h` prior to writing.
+        let h: &mut [u32; N] = unsafe { &mut *(h_buf.as_mut_ptr() as *mut [u32; N]) };
+        if !codec::decode_pubkey_u32(&bytes[1..], h) {
             return Err(ProgramError::InvalidArgument);
         }
 
-        ntt::ntt(&mut h);
-        let n_inv = ntt::N_INV as u64;
-        let q = Q as u64;
-        let mut packed = [0u16; N];
-        for (i, &slot) in h.iter().enumerate() {
-            packed[i] = (slot as u64 * n_inv % q) as u16;
-        }
-        Ok(Falcon512PreparedPubkey(packed))
+        ntt::ntt_unreduced(h);
+        let mut packed_buf = [MaybeUninit::<u16>::uninit(); N];
+        // SAFETY: `pack_prepared_from_unreduced_ntt` writes every slot `0..N`.
+        let packed: &mut [u16; N] = unsafe { &mut *(packed_buf.as_mut_ptr() as *mut [u16; N]) };
+        pack_prepared_from_unreduced_ntt(h, packed);
+        Ok(Falcon512PreparedPubkey(*packed))
     }
 }
 
@@ -457,11 +459,18 @@ impl<const TURBO: bool> Falcon512PreparedPubkey<TURBO> {
 impl<const TURBO: bool> TryFrom<&[u8]> for Falcon512PreparedPubkey<TURBO> {
     type Error = ProgramError;
 
+    /// Deserialise a 1024-byte prepared pubkey and validate that every NTT
+    /// coefficient is `< Q`. Returns `Err(InvalidArgument)` on wrong length
+    /// or any out-of-range coefficient.
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
         let bytes: [u8; FALCON_512_PREPARED_PUBKEY_LEN] = value
             .try_into()
             .map_err(|_| ProgramError::InvalidArgument)?;
-        Ok(Self::from_bytes(bytes))
+        let pk = Self::from_bytes(bytes);
+        if !pk.validate() {
+            return Err(ProgramError::InvalidArgument);
+        }
+        Ok(pk)
     }
 }
 
@@ -598,35 +607,50 @@ impl Falcon512Signature {
         let nonce = &sig[1..1 + NONCE_LEN];
         let comp = &sig[1 + NONCE_LEN..];
 
-        let mut s2 = [0i16; N];
-        if !codec::decompress_signature(comp, &mut s2) {
+        use core::mem::MaybeUninit;
+        let mut s2_buf = [MaybeUninit::<i16>::uninit(); N];
+        // SAFETY: `decompress_signature` writes every slot before returning `true`.
+        let s2_ref: &mut [i16; N] = unsafe { &mut *(s2_buf.as_mut_ptr() as *mut [i16; N]) };
+        if !codec::decompress_signature(comp, s2_ref) {
             return false;
         }
 
-        let mut c = [0u16; N];
-        codec::hash_to_point::<TURBO>(nonce, message, &mut c);
+        let mut c_buf = [MaybeUninit::<u16>::uninit(); N];
+        // SAFETY: `hash_to_point` writes every slot `0..N` without reading `c_ref`.
+        let c_ref: &mut [u16; N] = unsafe { &mut *(c_buf.as_mut_ptr() as *mut [u16; N]) };
+        codec::hash_to_point::<TURBO>(nonce, message, c_ref);
 
-        check_norm(&pk[1..], &s2, &c)
+        check_norm(&pk[1..], s2_ref, c_ref)
+    }
+}
+
+#[inline(always)]
+fn pack_prepared_from_unreduced_ntt(h_ntt: &[u32; N], packed: &mut [u16; N]) {
+    let n_inv = ntt::N_INV as u64;
+    let q = Q as u64;
+    for (dst, &slot) in packed.iter_mut().zip(h_ntt.iter()) {
+        *dst = (slot as u64 * n_inv % q) as u16;
     }
 }
 
 #[inline(never)]
 fn check_norm(pk_data: &[u8], s2: &[i16; N], c: &[u16; N]) -> bool {
-    let mut h_ntt = [0u32; N];
-    if !codec::decode_pubkey_u32(pk_data, &mut h_ntt) {
+    use core::mem::MaybeUninit;
+    let mut h_buf = [MaybeUninit::<u32>::uninit(); N];
+    // SAFETY: `decode_pubkey_u32` writes every slot `0..N` before returning `true`.
+    let h_ntt: &mut [u32; N] = unsafe { &mut *(h_buf.as_mut_ptr() as *mut [u32; N]) };
+    if !codec::decode_pubkey_u32(pk_data, h_ntt) {
         return false;
     }
-    ntt::ntt(&mut h_ntt);
+    ntt::ntt_unreduced(h_ntt);
     // Match the prepared-pubkey path: pre-fold N_INV into h_pk_NTT, narrow
     // to u16 (each value < Q < 2^14). See `prepare_pubkey` for the identity
     // that makes this correct.
-    let n_inv = ntt::N_INV as u64;
-    let q = Q as u64;
-    let mut packed = [0u16; N];
-    for (i, &slot) in h_ntt.iter().enumerate() {
-        packed[i] = (slot as u64 * n_inv % q) as u16;
-    }
-    norm_check_with_prepared(&packed, s2, c)
+    let mut packed_buf = [MaybeUninit::<u16>::uninit(); N];
+    // SAFETY: `pack_prepared_from_unreduced_ntt` writes every slot `0..N`.
+    let packed: &mut [u16; N] = unsafe { &mut *(packed_buf.as_mut_ptr() as *mut [u16; N]) };
+    pack_prepared_from_unreduced_ntt(h_ntt, packed);
+    norm_check_with_prepared(packed, s2, c)
 }
 
 #[inline(never)]

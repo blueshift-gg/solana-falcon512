@@ -508,13 +508,20 @@ const fn ntt_last_level(r: &mut [u32; N]) {
     }
 }
 
-pub const fn ntt(r: &mut [u32; N]) {
+/// Forward NTT without the final canonicalising `% Q` pass. Leaves every
+/// element bounded by `10·Q`, which is safe when the caller immediately
+/// multiplies by `N_INV` and reduces `% Q` (avoids 512 redundant `mod64`s).
+pub(crate) const fn ntt_unreduced(r: &mut [u32; N]) {
     ntt_main_levels(r);
     ntt_last_level(r);
+}
+
+#[cfg(test)]
+pub const fn ntt(r: &mut [u32; N]) {
+    ntt_unreduced(r);
     // Final reduction. The lazy-reduce butterflies leave each element bounded
-    // by ~10·Q which fits in u32 fine for runtime use, but `ntt()` is the
-    // const-fn entry point used by `prepare_pubkey`, and a serialized
-    // prepared pubkey should be canonical (every element in [0, Q)).
+    // by ~10·Q which fits in u32 fine for runtime use, but `ntt()` in tests
+    // should return canonical elements in [0, Q).
     let q = Q as u64;
     let mut k = 0;
     while k < N {

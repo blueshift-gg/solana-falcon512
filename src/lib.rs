@@ -551,8 +551,8 @@ impl Falcon512Signature {
         let nonce = &sig[1..1 + NONCE_LEN];
         let comp = &sig[1 + NONCE_LEN..];
 
-        // Zero-initialised: a `&mut [T; N]` to uninitialised integers is UB,
-        // even when the callee writes every slot before it reads one.
+        // Zero-initialised: `MaybeUninit` docs call `&mut` to uninit data UB,
+        // and on SBF the memset costs only ~91 CU for all three buffers.
         let mut s2 = [0i16; N];
         if !codec::decompress_signature(comp, &mut s2) {
             return false;

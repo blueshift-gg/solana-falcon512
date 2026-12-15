@@ -7,7 +7,7 @@ use super::*;
 
 // Single-shot tests targeted at Miri to exercise every `unsafe` block
 // in the verify path exactly once. Designed for:
-//     cargo +nightly miri test --lib miri_unsafe_paths
+//     MIRIFLAGS=-Zmiri-recursive-validation cargo +nightly miri test --lib miri_unsafe_paths
 // The full proptest/differential suite is too slow under Miri's
 // interpreter; this module is the minimum that hits each `unsafe`
 // site without thousands of iterations.
@@ -15,8 +15,8 @@ use super::*;
 // Coverage:
 //   - `Falcon512Pubkey::<false>::from_ref` repr-transparent cast
 //   - `Falcon512Signature::from_ref` repr-transparent cast
-//   - `MaybeUninit` patterns in `verify_with_prepared` and
-//     `norm_check_with_prepared`
+//   - the scratch buffers in `verify_with_prepared` and
+//     `norm_check_with_prepared` (recursive validation checks pointees)
 //   - `decompress_signature`'s `read_unaligned` u64 trailing scan
 //   - `hash_to_point`'s raw-pointer walk over the rate lanes and `c[]`
 //   - `Falcon512PreparedPubkey::<false>::from_ref` alignment-required cast
@@ -63,13 +63,11 @@ fn verify_path_exercises_unsafe() {
 
 #[test]
 fn verify_with_prepared_path_exercises_unsafe() {
-    // Path 3: `prepare_pubkey` (const fn, no unsafe but exercises
-    // the `MaybeUninit` work below).
+    // Path 3: `prepare_pubkey` (const fn, no unsafe).
     let pk = Falcon512Pubkey::<false>::from(*PK_BYTES);
     let prepared = pk.prepare_pubkey();
-    // Path 4: `verify_with_prepared` — exercises `MaybeUninit` in
-    // `s2_buf` / `c_buf` and the `MaybeUninit` in
-    // `norm_check_with_prepared::buf`.
+    // Path 4: `verify_with_prepared` — exercises the `s2` / `c` scratch
+    // buffers and `norm_check_with_prepared::buf`.
     let sig: &Falcon512Signature = Falcon512Signature::from_ref(SIG_BYTES);
     assert!(sig.verify_with_prepared(MESSAGE, &prepared));
 }

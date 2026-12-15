@@ -551,29 +551,17 @@ impl Falcon512Signature {
         let nonce = &sig[1..1 + NONCE_LEN];
         let comp = &sig[1 + NONCE_LEN..];
 
-        // Stack buffers are uninit rather than zero-initialised: both
-        // `decompress_signature` and `hash_to_point` write every slot before
-        // it's read, so the 1024-byte memset for each (~250 CU each on SBF)
-        // is pure overhead. SAFETY justifications inline.
-        use core::mem::MaybeUninit;
-        let mut s2_buf = [MaybeUninit::<i16>::uninit(); N];
-        // SAFETY: `decompress_signature` only writes to its `s2` argument
-        // (via `for u in s2.iter_mut(); *u = ...`) and never reads from it.
-        // After it returns `true`, every slot has been written, so we can
-        // treat the buffer as initialised.
-        let s2_ref: &mut [i16; N] = unsafe { &mut *(s2_buf.as_mut_ptr() as *mut [i16; N]) };
-        if !codec::decompress_signature(comp, s2_ref) {
+        // Zero-initialised: `MaybeUninit` docs call `&mut` to uninit data UB,
+        // and on SBF the memset costs only ~91 CU for all three buffers.
+        let mut s2 = [0i16; N];
+        if !codec::decompress_signature(comp, &mut s2) {
             return false;
         }
 
-        let mut c_buf = [MaybeUninit::<u16>::uninit(); N];
-        // SAFETY: `hash_to_point` writes every slot via the running
-        // `c_p..c_end` pointer (no reads from `c`), and always returns with
-        // `c_p == c_end` so all N slots are initialised on return.
-        let c_ref: &mut [u16; N] = unsafe { &mut *(c_buf.as_mut_ptr() as *mut [u16; N]) };
-        codec::hash_to_point::<TURBO>(nonce, message, c_ref);
+        let mut c = [0u16; N];
+        codec::hash_to_point::<TURBO>(nonce, message, &mut c);
 
-        norm_check_with_prepared(&prepared.0, s2_ref, c_ref)
+        norm_check_with_prepared(&prepared.0, &s2, &c)
     }
 
     /// Verify against a raw pubkey. Decodes and runs the forward NTT on every
@@ -639,18 +627,11 @@ fn norm_check_with_prepared(h_pk_ntt: &[u16; N], s2: &[i16; N], c: &[u16; N]) ->
     // The last inv-NTT level is then folded into the L2-norm accumulation
     // via `last_level_fused_norm`, so `buf`'s 512 final values never get
     // written-then-re-read (~2.5k CU saved over the unfused split).
-    use core::mem::MaybeUninit;
-    let mut buf_uninit = [MaybeUninit::<u32>::uninit(); N];
-    // SAFETY: `ntt_main_levels_from_signed` writes every slot of `r`
-    // before any subsequent reader sees it (the level-1 sgn_ct_bf
-    // butterflies cover all N positions: r[j] and r[j + N/2] for
-    // j ∈ [0, N/2)). The 2 KB memset-to-zero this avoids is pure overhead
-    // since `buf` is never read before being fully overwritten.
-    let buf: &mut [u32; N] = unsafe { &mut *(buf_uninit.as_mut_ptr() as *mut [u32; N]) };
-    ntt::ntt_main_levels_from_signed(buf, s2);
-    ntt::fused_last_fwd_mul_first_inv(buf, h_pk_ntt);
-    ntt::inv_ntt_main_levels(buf);
-    ntt::last_level_fused_norm(buf, c, s2, L2_BOUND)
+    let mut buf = [0u32; N];
+    ntt::ntt_main_levels_from_signed(&mut buf, s2);
+    ntt::fused_last_fwd_mul_first_inv(&mut buf, h_pk_ntt);
+    ntt::inv_ntt_main_levels(&mut buf);
+    ntt::last_level_fused_norm(&buf, c, s2, L2_BOUND)
 }
 
 #[cfg(test)]

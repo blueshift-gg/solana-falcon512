@@ -1,13 +1,14 @@
 //! Pure-Rust Falcon-512 signature **verification**, optimised for Solana SBF.
 //!
-//! Implements [FN-DSA / Falcon] signature verification (compressed-format
-//! signatures only, header byte `0x39`). The crate is `no_std`, allocation
-//! free, using [`solana_shake`] for SHAKE256 and optional TurboSHAKE256.
-//! With a prepared pubkey, the fixed SBF benchmark uses about 175k compute
-//! units with SHAKE256 or 133k with TurboSHAKE256. Cost varies with message
-//! length and rejection sampling.
+//! Implements original [Falcon v1.2] signature verification (`SHAKE256(nonce || msg)`,
+//! compressed-format signatures only, header byte `0x39`). This crate does
+//! **not** implement the upcoming NIST FIPS 206 / FN-DSA public-key hashing
+//! variant. The crate is `no_std`, allocation free, using [`solana_shake`]
+//! for SHAKE256 and optional TurboSHAKE256. With a prepared pubkey, the fixed
+//! SBF benchmark uses about 175k compute units with SHAKE256 or 133k with
+//! TurboSHAKE256. Cost varies with message length and rejection sampling.
 //!
-//! [FN-DSA / Falcon]: https://falcon-sign.info
+//! [Falcon v1.2]: https://falcon-sign.info
 //!
 //! # Quick start
 //!
@@ -43,6 +44,13 @@
 //! - **Falcon-512 only.** Falcon-1024 is not supported.
 //! - **Compressed-format signatures only** (header `0x39`). Padded (`0x49`)
 //!   and CT-format signatures are rejected.
+//! - **Falcon v1.2 only (not FIPS 206 / FN-DSA).** `hash_to_point` computes
+//!   `SHAKE256(nonce || msg)` matching original Falcon v1.2 (PQClean /
+//!   `pqcrypto-falcon`). NIST has indicated that FIPS 206 (FN-DSA) will adopt
+//!   public-key hashing from "A Closer Look at Falcon" (ePrint 2024/1769);
+//!   because no public FIPS 206 draft has been published yet, FN-DSA is not
+//!   implemented here. Callers that want key-binding today can sign and verify
+//!   over `pk_bytes || msg` (or `domain || pk_bytes || msg`).
 //! - **Verify only.** Key generation and signing are out of scope; produce
 //!   keys and signatures with PQClean / `pqcrypto-falcon` or a hardware key.
 //!

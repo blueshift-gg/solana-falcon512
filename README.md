@@ -125,13 +125,31 @@ signature.verify_with_prepared(message, &PREPARED_PUBKEY)
 
 ## Compatibility
 
-| Variant                                | Supported |
-| -------------------------------------- | --------- |
-| Falcon-512 compressed (`0x39`)         | ✅        |
-| Falcon-512 padded (`0x49`)             | ❌        |
-| Falcon-512 CT format                   | ❌        |
-| Falcon-1024                            | ❌        |
-| Sign / keygen                          | ❌ (verify only — generate keys with PQClean / `pqcrypto-falcon`) |
+| Variant                                                | Supported |
+| ------------------------------------------------------ | --------- |
+| Falcon-512 v1.2 compressed (`0x39`, `SHAKE256(nonce \|\| msg)`) | ✅        |
+| NIST FIPS 206 / FN-DSA (public-key hashing, ePrint 2024/1769) | ❌ (pending public FIPS 206 draft) |
+| Falcon-512 padded (`0x49`)                             | ❌        |
+| Falcon-512 CT format                                   | ❌        |
+| Falcon-1024                                            | ❌        |
+| Sign / keygen                                          | ❌ (verify only - generate keys with PQClean / `pqcrypto-falcon`) |
+
+### Falcon v1.2 vs NIST FIPS 206 (FN-DSA)
+
+This crate verifies **original Falcon v1.2** signatures where `hash_to_point`
+digests `SHAKE256(nonce || msg)`, matching PQClean and `pqcrypto-falcon`.
+
+NIST has indicated that FIPS 206 (FN-DSA) will adopt the changes from
+"A Closer Look at Falcon" (ePrint 2024/1769): hashing the public key into
+`hash_to_point` and redrawing the salt on each signing attempt. Only public-key
+hashing affects verification. Because no public FIPS 206 draft has been
+published yet and the final hash layout may change, this crate does not
+implement FN-DSA verification.
+
+**Caller-side key binding today:** integrators who want public-key binding
+before FIPS 206 is finalized can sign and verify over `pk || msg` (using the
+897-byte wire public key), or `domain || pk || msg` to also bind protocol
+context. See `host-tests/tests/fndsa_compat.rs` for examples.
 
 ### Prepared pubkey: a blockchain-specific optimisation
 
@@ -223,7 +241,7 @@ std::fs::write("program/tests/fixtures/falcon.sk", sk.as_bytes()).unwrap();
 
 Verification operates exclusively on public data (signature, pubkey, message), so the implementation is deliberately not constant-time — it short-circuits on header / length / decompression failures and on the running L2 norm exceeding the bound. None of those leak secret information.
 
-For the underlying cryptography see [Falcon][falcon] and [NIST FN-DSA / FIPS 206][fndsa].
+For the underlying cryptography see [Falcon v1.2][falcon] (implemented here) and the upcoming [NIST FN-DSA / FIPS 206][fndsa] standard (not yet implemented by this crate).
 
 [falcon]: https://falcon-sign.info
 [fndsa]: https://csrc.nist.gov/pubs/fips/206/ipd
@@ -240,7 +258,7 @@ Falcon signing samples a fresh 40-byte nonce per signature, so `sign(sk, msg)` r
 
 #### 3. No built-in domain separation
 
-`hash_to_point` digests `SHAKE256(nonce ‖ message)` with no extra prefix. If the same Falcon keypair is used across two protocols (e.g. authentication and payments), a signature produced for protocol A may be replayable in protocol B if their message formats happen to overlap. Consider using domain separation in your message to avoid this issue.
+`hash_to_point` digests `SHAKE256(nonce || message)` (original Falcon v1.2) with no protocol prefix and without hashing the public key. If the same Falcon keypair is used across two protocols (e.g. authentication and payments), a signature produced for protocol A may be replayable in protocol B if their message formats happen to overlap. Callers that want both domain separation and key binding today can sign and verify over `domain || pk || message` (or `pk || message`).
 
 #### 4. Compressed format only
 

@@ -136,3 +136,104 @@ fn verify_with_runtime_prepared_pubkey() {
         }
     }
 }
+
+const SIG_32: [u8; SIG_LEN] = *include_bytes!("fixtures/sample_sig_32.bin");
+const SIG_256: [u8; SIG_LEN] = *include_bytes!("fixtures/sample_sig_256.bin");
+const SIG_1260: [u8; SIG_LEN] = *include_bytes!("fixtures/sample_sig_1260.bin");
+
+fn deterministic_sweep_msg(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect()
+}
+
+fn build_runtime_prepared_ix_data(pk: &[u8], sig: [u8; SIG_LEN], msg: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(1 + pk.len() + SIG_LEN + msg.len());
+    data.push(2);
+    data.extend_from_slice(pk);
+    data.extend_from_slice(&sig);
+    data.extend_from_slice(msg);
+    data
+}
+
+#[test]
+fn verify_multi_length_cu_sweep() {
+    let (mollusk, program_id) = make_mollusk();
+    let pk = *include_bytes!("fixtures/falcon.pk");
+
+    // (message_len, signature, mode0_max_cu, mode2_max_cu)
+    // Upper bounds leave ~5% headroom above measured SBF v0/v3 CUs to catch
+    // regressions while tolerating minor LLVM codegen shifts.
+    let cases: &[(usize, [u8; SIG_LEN], u64, u64)] = &[
+        (32, SIG_32, 185_000, 235_000),
+        (256, SIG_256, 205_000, 255_000),
+        (1260, SIG_1260, 285_000, 330_000),
+    ];
+
+    for &(len, sig, mode0_max_cu, mode2_max_cu) in cases {
+        let msg = deterministic_sweep_msg(len);
+
+        // Mode 0: compile-time prepared pubkey (SHAKE256).
+        let ix_mode0 = Instruction {
+            program_id,
+            accounts: vec![],
+            data: build_ix_data(sig, &msg),
+        };
+        let res_mode0 = mollusk.process_instruction(&ix_mode0, &[]);
+        assert!(
+            !res_mode0.program_result.is_err(),
+            "mode 0 verify failed for {len} B msg: {:?}",
+            res_mode0.program_result
+        );
+        assert!(
+            res_mode0.compute_units_consumed <= mode0_max_cu,
+            "mode 0 CU regression for {len} B msg: {} > {mode0_max_cu}",
+            res_mode0.compute_units_consumed
+        );
+        println!(
+            "verify_sweep_mode0 ({len} B) OK - compute units consumed: {}",
+            res_mode0.compute_units_consumed
+        );
+
+        // Mode 2: runtime-prepared wire pubkey (SHAKE256).
+        let ix_mode2 = Instruction {
+            program_id,
+            accounts: vec![],
+            data: build_runtime_prepared_ix_data(&pk, sig, &msg),
+        };
+        let res_mode2 = mollusk.process_instruction(&ix_mode2, &[]);
+        assert!(
+            !res_mode2.program_result.is_err(),
+            "mode 2 verify failed for {len} B msg: {:?}",
+            res_mode2.program_result
+        );
+        assert!(
+            res_mode2.compute_units_consumed <= mode2_max_cu,
+            "mode 2 CU regression for {len} B msg: {} > {mode2_max_cu}",
+            res_mode2.compute_units_consumed
+        );
+        println!(
+            "verify_sweep_mode2 ({len} B) OK - compute units consumed: {}",
+            res_mode2.compute_units_consumed
+        );
+
+        // Tampered last byte must be rejected on both modes.
+        let mut tampered = msg;
+        *tampered.last_mut().unwrap() ^= 0x01;
+        for data in [
+            build_ix_data(sig, &tampered),
+            build_runtime_prepared_ix_data(&pk, sig, &tampered),
+        ] {
+            let ix_bad = Instruction {
+                program_id,
+                accounts: vec![],
+                data,
+            };
+            let res_bad = mollusk.process_instruction(&ix_bad, &[]);
+            assert!(
+                res_bad.program_result.is_err(),
+                "expected failure on tampered {len} B msg"
+            );
+        }
+    }
+}

@@ -39,3 +39,35 @@ fn gen_sample_sig() {
         out.display()
     );
 }
+
+fn deterministic_sweep_msg(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect()
+}
+
+#[test]
+#[ignore = "regenerates the static multi-length signature fixtures (32, 256, 1260 bytes)"]
+fn gen_length_sweep_sigs() {
+    let dir: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("program/tests/fixtures");
+    let sk_bytes = fs::read(dir.join("falcon.sk")).unwrap();
+    let sk = falcon512::SecretKey::from_bytes(&sk_bytes).unwrap();
+
+    for len in [32usize, 256, 1260] {
+        let msg = deterministic_sweep_msg(len);
+        let sig = falcon512::detached_sign(&msg, &sk);
+        let mut padded = [0u8; SIG_LEN];
+        padded[..sig.as_bytes().len()].copy_from_slice(sig.as_bytes());
+
+        let out = dir.join(format!("sample_sig_{len}.bin"));
+        fs::write(&out, padded).unwrap();
+        println!(
+            "wrote {} bytes (msg len = {len}) to {}",
+            padded.len(),
+            out.display()
+        );
+    }
+}

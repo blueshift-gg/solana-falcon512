@@ -2,38 +2,69 @@ use crate::{N, Q};
 use solana_shake::Shake;
 
 pub fn decode_pubkey_u32(buf: &[u8], h: &mut [u32; N]) -> bool {
-    if buf.len() < (N * 14) / 8 {
+    // 512 × 14 = 7,168 bits = 896 bytes = 128 × 7-byte blocks, with zero
+    // trailing bits. Each 7-byte big-endian block unpacks directly into 4
+    // fourteen-bit coefficients with constant shifts and no bit-counter.
+    const PUBKEY_BODY_LEN: usize = (N * 14) / 8;
+    if buf.len() < PUBKEY_BODY_LEN {
         return false;
     }
-    // u64 acc / acc_len so all shifts and comparisons stay native SBF u64,
-    // avoiding `lsh 0x20 ; rsh 0x20` zero-extends. acc_len ≤ 21 always, and
-    // acc only ever holds bits we explicitly haven't consumed via `>> acc_len`,
-    // so the wider type is a no-op semantically.
-    let mut acc: u64 = 0;
-    let mut acc_len: u64 = 0;
-    let mut idx_in = 0usize;
-    let mut idx_out = 0usize;
-    while idx_out < N {
-        // SAFETY: idx_out < N by loop bound; idx_in < buf.len() because we
-        // entered with at least (N * 14) / 8 bytes and advance idx_in once
-        // per iter — which is enough to produce N outputs (8 bytes per 14-bit
-        // chunk).
-        unsafe { core::hint::assert_unchecked(idx_out < N && idx_in < buf.len()) };
-        acc = (acc << 8) | buf[idx_in] as u64;
-        idx_in += 1;
-        acc_len += 8;
-        if acc_len >= 14 {
-            acc_len -= 14;
-            let w = ((acc >> acc_len) & 0x3FFF) as u32;
-            if w >= Q {
-                return false;
-            }
-            h[idx_out] = w;
-            idx_out += 1;
+    let ptr = buf.as_ptr();
+    let q = Q;
+    // First 127 blocks: reading 8 bytes at `7 * block` stays within 896 bytes
+    // (max offset 7 * 126 + 8 = 890 <= 896). The 56 block bits occupy the top
+    // 56 bits of the big-endian u64.
+    let mut block = 0usize;
+    while block < (N / 4) - 1 {
+        let off = block * 7;
+        let out = block * 4;
+        unsafe { core::hint::assert_unchecked(out + 3 < N) };
+        // SAFETY: `off + 8 <= 890 <= PUBKEY_BODY_LEN <= buf.len()`.
+        let v = u64::from_be(unsafe { (ptr.add(off) as *const u64).read_unaligned() });
+        let w0 = (v >> 50) as u32;
+        let w1 = ((v >> 36) & 0x3FFF) as u32;
+        let w2 = ((v >> 22) & 0x3FFF) as u32;
+        let w3 = ((v >> 8) & 0x3FFF) as u32;
+        if w0 >= q || w1 >= q || w2 >= q || w3 >= q {
+            return false;
         }
+        h[out] = w0;
+        h[out + 1] = w1;
+        h[out + 2] = w2;
+        h[out + 3] = w3;
+        block += 1;
     }
-    (acc & ((1u64 << acc_len) - 1)) == 0
+    // Final block (bytes 889..896): read the last 8 bytes (888..896) as a
+    // big-endian u64; the 56 block bits sit in the bottom 56 bits.
+    // SAFETY: `PUBKEY_BODY_LEN = 896 >= 8` and `buf.len() >= 896`.
+    let v = u64::from_be(unsafe { (ptr.add(PUBKEY_BODY_LEN - 8) as *const u64).read_unaligned() });
+    let w0 = ((v >> 42) & 0x3FFF) as u32;
+    let w1 = ((v >> 28) & 0x3FFF) as u32;
+    let w2 = ((v >> 14) & 0x3FFF) as u32;
+    let w3 = (v & 0x3FFF) as u32;
+    if w0 >= q || w1 >= q || w2 >= q || w3 >= q {
+        return false;
+    }
+    h[N - 4] = w0;
+    h[N - 3] = w1;
+    h[N - 2] = w2;
+    h[N - 1] = w3;
+    true
 }
+
+/// Leading-zero count of a `u8` (8 for 0), used for O(1) unary quotient
+/// decoding in Golomb-Rice decompression without relying on a hardware CLZ
+/// instruction (SBF lowers `u64::leading_zeros` to a multi-instruction
+/// software routine).
+const CLZ8: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = (i as u8).leading_zeros() as u8;
+        i += 1;
+    }
+    table
+};
 
 /// Decode one Golomb-Rice-encoded `s2` coefficient from `buf`, advancing the
 /// shared bit-stream state (`acc`, `acc_len`, `idx_in`). Returns `None` on any
@@ -44,6 +75,7 @@ pub fn decode_pubkey_u32(buf: &[u8], h: &mut [u32; N]) -> bool {
 /// the pre-extraction version — the helper exists for Kani-targetable
 /// verification, not as a function-call boundary at runtime. Precondition:
 /// `*acc_len <= 7` (caller maintains this between calls).
+#[cfg(any(test, kani))]
 #[inline(always)]
 pub(crate) fn decompress_one_coeff(
     buf: &[u8],
@@ -88,51 +120,118 @@ pub(crate) fn decompress_one_coeff(
     Some(if s != 0 { -m_i16 } else { m_i16 })
 }
 
+/// Decompress a Golomb-Rice-encoded `s2` polynomial into `s2` and return its
+/// squared L2 norm `Σ s2[i]²`, or `None` on any malformed/non-canonical input.
+///
+/// Uses an MSB-aligned 64-bit bit buffer refilled 32 bits at a time:
+/// - Invariant: the top `avail` bits of `bits` hold the next `avail` unread
+///   bits from `buf[..idx_in]`, and the bottom `64 - avail` bits are zero.
+/// - Every valid Falcon-512 coefficient consumes between 9 and 24 bits
+///   (1 sign + 7 low + at most 15 unary zero bits + 1 stop bit), so a single
+///   32-bit refill when `avail < 24` guarantees the entire coefficient fits
+///   without an inner refill branch.
+/// - Trailing residual bits in the last partially consumed byte *and* any
+///   already-buffered trailing bytes both sit in `bits`, so `bits != 0`
+///   rejects non-zero padding in one check before the 8-byte tail scan.
 #[inline(always)]
-pub fn decompress_signature(buf: &[u8], s2: &mut [i16; N]) -> bool {
-    // Accumulator is u64 so the per-byte shift-in (`acc << 8 | byte`) and the
-    // windowed extract (`acc >> acc_len`) can use native SBF u64 arithmetic
-    // without the `lsh 0x20 ; rsh 0x20` truncation pair LLVM-SBF emits to
-    // simulate u32 shifts. acc_len ≤ 8 throughout, so no bit ever escapes the
-    // bottom 16 bits — the upper bits stay zero and the final residual-bits
-    // check `acc & ((1<<acc_len) - 1)` is unaffected by the wider register.
-    let mut acc: u64 = 0;
-    // acc_len is u64 (not u32) to keep all comparisons / shifts in native SBF
-    // u64 — a u32 here forces `lsh 0x20 ; rsh 0x20` zero-extends around
-    // `acc_len == 0` and `acc >> acc_len`. acc_len ≤ 8 always, so the wider
-    // type doesn't change semantics.
-    let mut acc_len: u64 = 0;
+pub(crate) fn decompress_signature_with_norm(buf: &[u8], s2: &mut [i16; N]) -> Option<u64> {
+    let mut bits: u64 = 0;
+    let mut avail: u64 = 0;
     let mut idx_in = 0usize;
+    let mut s2_norm: u64 = 0;
+    let buf_len = buf.len();
+    let buf_ptr = buf.as_ptr();
+
     for u in s2.iter_mut().take(N) {
-        match decompress_one_coeff(buf, &mut acc, &mut acc_len, &mut idx_in) {
-            Some(v) => *u = v,
-            None => return false,
+        if avail < 24 {
+            if idx_in + 4 <= buf_len {
+                // SAFETY: `idx_in + 4 <= buf_len` and `buf_ptr` is valid for
+                // `buf_len` bytes. Unaligned u32 loads are supported on SBF.
+                let word =
+                    u32::from_be(unsafe { (buf_ptr.add(idx_in) as *const u32).read_unaligned() });
+                bits |= (word as u64) << (32 - avail);
+                avail += 32;
+                idx_in += 4;
+            } else {
+                while avail < 24 && idx_in < buf_len {
+                    // SAFETY: `idx_in < buf_len`.
+                    let byte = unsafe { *buf_ptr.add(idx_in) };
+                    bits |= (byte as u64) << (56 - avail);
+                    avail += 8;
+                    idx_in += 1;
+                }
+            }
         }
+        if avail < 9 {
+            return None;
+        }
+        let b = bits >> 56;
+        bits <<= 8;
+        avail -= 8;
+        let s = b & 128;
+        let low = b & 127;
+
+        let m = if (bits as i64) < 0 {
+            // Fast path (k = 0): top unary bit is 1. Because avail >= 1 and
+            // all bits below the top `avail` bits are 0, bit 63 being 1 is
+            // guaranteed to be an unread stream bit.
+            bits <<= 1;
+            avail -= 1;
+            if s != 0 && low == 0 {
+                return None;
+            }
+            low
+        } else {
+            let top = (bits >> 56) as usize;
+            let k = if top != 0 {
+                CLZ8[top] as u64
+            } else {
+                8 + CLZ8[((bits >> 48) & 0xFF) as usize] as u64
+            };
+            if k >= 16 || k >= avail {
+                return None;
+            }
+            let shift = k + 1;
+            bits <<= shift;
+            avail -= shift;
+            (k << 7) | low
+        };
+
+        let m_i16 = m as i16;
+        *u = if s != 0 { -m_i16 } else { m_i16 };
+        s2_norm += m * m;
     }
-    if (acc & ((1u64 << acc_len) - 1)) != 0 {
-        return false;
+
+    // All remaining unread bits in `bits` (residual bits of the final partial
+    // byte plus any already-loaded trailing bytes) must be zero.
+    if bits != 0 {
+        return None;
     }
-    // The compressed encoding may end before the buffer; remaining bytes are
-    // zero-padding and must all be zero. Verify 8 bytes at a time (one u64
-    // load + cmp) instead of byte-by-byte — for typical Falcon sigs this
-    // tail is ~10-100 bytes, so the bulk path saves ~5x the per-byte cost.
+
+    // Verify remaining unbuffered padding bytes are all zero, 8 bytes at a time.
     let mut i = idx_in;
-    while i + 8 <= buf.len() {
-        // SAFETY: `i + 8 <= buf.len()` (loop guard) and `buf` is a valid
-        // slice. Unaligned u64 read is supported on SBF.
-        let chunk = unsafe { (buf.as_ptr().add(i) as *const u64).read_unaligned() };
+    while i + 8 <= buf_len {
+        // SAFETY: `i + 8 <= buf_len` (loop guard) and `buf` is a valid slice.
+        // Unaligned u64 read is supported on SBF.
+        let chunk = unsafe { (buf_ptr.add(i) as *const u64).read_unaligned() };
         if chunk != 0 {
-            return false;
+            return None;
         }
         i += 8;
     }
-    while i < buf.len() {
+    while i < buf_len {
         if buf[i] != 0 {
-            return false;
+            return None;
         }
         i += 1;
     }
-    true
+    Some(s2_norm)
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub fn decompress_signature(buf: &[u8], s2: &mut [i16; N]) -> bool {
+    decompress_signature_with_norm(buf, s2).is_some()
 }
 
 pub fn hash_to_point<const TURBO: bool>(nonce: &[u8], message: &[u8], c: &mut [u16; N]) {

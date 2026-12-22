@@ -233,9 +233,32 @@ pub(crate) const fn fused_step_kernel(
     (new_low, new_high)
 }
 
+/// Per-pair `s1`-only body of `last_two_levels_fused_norm`: inv-GS step at
+/// `len = N/2` + `|s1c_lo|² + |s1c_hi|²` contribution (when `Σ s2[i]²` was
+/// already accumulated during signature decompression).
+#[inline(always)]
+pub(crate) const fn fused_norm_s1_step(u: u64, v: u64, c_lo: u16, c_hi: u16, zeta: u64) -> u64 {
+    let q = Q as u64;
+    let half_q = q / 2;
+    let new_lo = u + v;
+    let new_hi = (u + LAZY_OFFSET_GS - v) * zeta;
+    let raw_lo = ((c_lo as u64)
+        .wrapping_add(BIG_Q_FUSED_NORM)
+        .wrapping_sub(new_lo))
+        % q;
+    let raw_hi = ((c_hi as u64)
+        .wrapping_add(BIG_Q_FUSED_NORM)
+        .wrapping_sub(new_hi))
+        % q;
+    let s1c_lo = if raw_lo > half_q { q - raw_lo } else { raw_lo };
+    let s1c_hi = if raw_hi > half_q { q - raw_hi } else { raw_hi };
+    s1c_lo * s1c_lo + s1c_hi * s1c_hi
+}
+
 /// Per-pair body of `last_level_fused_norm`: inv-GS step + L2 contribution
 /// from positions `j` and `j + N/2`. Returns `|s1c_lo|² + |s1c_hi|² +
 /// s2_lo² + s2_hi²`.
+#[cfg(any(test, kani))]
 #[inline(always)]
 pub(crate) const fn fused_norm_step(
     buf_lo: u32,
@@ -302,6 +325,8 @@ macro_rules! ct_butterfly {
 // signed s2 → Q+s2 mapping), so `t = b·zeta ≤ (8·Q + 2047)·(Q-1) ≈ 1.233·10⁹`
 // — fits u32. The high-half subtract uses `9·Q²` as the offset (a multiple
 // of Q so `% Q` is unchanged) to keep `u + offset - t` non-negative.
+#[cfg(test)]
+#[allow(unused_macros)]
 macro_rules! ct_butterfly_lazy_t {
     ($r:ident, $j:expr, $len:expr, $zeta:expr) => {{
         let (lo, hi) = ct_butterfly_lazy_t_step($r[$j] as u64, $r[$j + $len] as u64, $zeta);
@@ -344,6 +369,7 @@ macro_rules! gs_butterfly {
 //
 // Each butterfly saves 1 `mod64` (the low-half `% q`) over the strict
 // variant — ~1.8k CU across 7 levels × 256 butterflies on the inverse path.
+#[cfg(test)]
 macro_rules! gs_butterfly_lazy {
     ($r:ident, $j:expr, $len:expr, $zeta:expr) => {{
         let (lo, hi) = gs_butterfly_lazy_step($r[$j] as u64, $r[$j + $len] as u64, $zeta);
@@ -352,20 +378,14 @@ macro_rules! gs_butterfly_lazy {
     }};
 }
 
-// Forward NTT levels with len = N/4 down to len = 2 (everything except the
-// first len=N/2 level and the final len=1 level). The first level is
-// handled separately so it can either operate in-place (`ntt_main_levels`)
-// or fuse the s2 sign-fix conversion (`ntt_main_levels_from_signed`).
-//
-// `assert_unchecked` calls communicate loop invariants (e.g. `start + 2*len
-// <= N`) that LLVM-SBF can't otherwise prove. Without them the backend emits
-// a per-butterfly `jge r, 0x200, <fail>` bounds check and 3-instruction
-// recompute of the high-half base address — visible in the unrolled hot
-// loop and worth hundreds of CUs across the full NTT.
+// Forward NTT levels with len = N/8 (64) down to len = 2, paired into 3
+// memory passes: (64+32), (16+8), and (4+2 with lazy-t on len=2).
+// Together with the fused (256+128) first pass in `ntt_main_levels` /
+// `ntt_main_levels_from_signed`, the 8 main forward levels run in 4 memory
+// passes instead of 5, eliminating 512 u32 loads and 512 u32 stores with
+// bit-for-bit identical butterfly operands, twiddles, and lazy bounds.
 #[inline(always)]
-pub(crate) const fn ntt_levels_after_first(r: &mut [u32; N]) {
-    // Compose two levels before storing. Each four-coefficient group uses
-    // one parent twiddle and its two children; lazy bounds are unchanged.
+const fn ntt_levels_from_64(r: &mut [u32; N]) {
     macro_rules! layers {
         ($len:expr) => {{
             let mut k = N / (2 * $len);
@@ -405,88 +425,105 @@ pub(crate) const fn ntt_levels_after_first(r: &mut [u32; N]) {
             }
         }};
     }
-    layers!(128);
-    layers!(32);
-    layers!(8);
-    let mut k = N / 4;
+    layers!(64);
+    layers!(16);
 
-    // Level len=2: 128 outer iters, 2 butterflies each. Outer-unroll by 2.
-    // This is the *last* main forward level, so we use the lazy-t variant
-    // that skips `t = ... % q`. The downstream consumer (fused step
-    // `α·a + β·b mod q` for runtime, or `ntt_last_level` for the const
-    // path) absorbs any un-reduction since the multiplications fit u64.
-    // Saves one `mod64` per butterfly × 256 butterflies ≈ 256 CU.
+    // Fused len=4 (strict CT) + len=2 (lazy-t CT): 64 blocks of 8 elements.
+    // Every butterfly executes on the exact same operands and twiddles as
+    // separate len=4 followed by len=2, keeping inputs to len=2 <= 8*Q+2047.
     {
+        let mut k = N / 8;
         let mut start = 0;
         while start < N {
             unsafe { core::hint::assert_unchecked(start + 8 <= N) };
-            let zeta_a = ZETAS[k] as u64;
-            let zeta_b = ZETAS[k + 1] as u64;
-            ct_butterfly_lazy_t!(r, start, 2, zeta_a);
-            ct_butterfly_lazy_t!(r, start + 1, 2, zeta_a);
-            ct_butterfly_lazy_t!(r, start + 4, 2, zeta_b);
-            ct_butterfly_lazy_t!(r, start + 5, 2, zeta_b);
-            k += 2;
+            let z = ZETAS[k] as u64;
+            let z0 = ZETAS[2 * k] as u64;
+            let z1 = ZETAS[2 * k + 1] as u64;
+            macro_rules! pair42 {
+                ($j:expr) => {{
+                    let (a, c) = ct_butterfly_step(r[$j] as u64, r[$j + 4] as u64, z);
+                    let (b, d) = ct_butterfly_step(r[$j + 2] as u64, r[$j + 6] as u64, z);
+                    let (a, b) = ct_butterfly_lazy_t_step(a, b, z0);
+                    let (c, d) = ct_butterfly_lazy_t_step(c, d, z1);
+                    r[$j] = a as u32;
+                    r[$j + 2] = b as u32;
+                    r[$j + 4] = c as u32;
+                    r[$j + 6] = d as u32;
+                }};
+            }
+            pair42!(start);
+            pair42!(start + 1);
             start += 8;
+            k += 1;
         }
     }
 }
 
 // Forward NTT levels with len = N/2 down to len = 2. In-place variant.
-// Used only by `ntt()` (const-fn / `prepare_pubkey`) — runtime uses
-// `ntt_main_levels_from_signed`. Lazy-reduce is fine here because `ntt()`
-// applies a final canonicalising reduction pass.
+// Used by `ntt()` (const-fn / `prepare_pubkey` / `try_prepare_pubkey`).
+// Pairs (256+128), (64+32), (16+8), (4+2) into 4 memory passes.
 pub const fn ntt_main_levels(r: &mut [u32; N]) {
-    // Level len=N/2 (k=1, single zeta). 256 butterflies, inner unroll by 8.
+    // Fused len=256 + len=128 pass.
     {
-        let zeta = ZETAS[1] as u64;
+        let z = ZETAS[1] as u64;
+        let z0 = ZETAS[2] as u64;
+        let z1 = ZETAS[3] as u64;
         let mut j = 0;
-        while j < N / 2 {
-            unsafe { core::hint::assert_unchecked(j + 7 + N / 2 < N) };
-            ct_butterfly!(r, j, N / 2, zeta);
-            ct_butterfly!(r, j + 1, N / 2, zeta);
-            ct_butterfly!(r, j + 2, N / 2, zeta);
-            ct_butterfly!(r, j + 3, N / 2, zeta);
-            ct_butterfly!(r, j + 4, N / 2, zeta);
-            ct_butterfly!(r, j + 5, N / 2, zeta);
-            ct_butterfly!(r, j + 6, N / 2, zeta);
-            ct_butterfly!(r, j + 7, N / 2, zeta);
-            j += 8;
+        while j < N / 4 {
+            unsafe { core::hint::assert_unchecked(j + 3 + 3 * (N / 4) < N) };
+            macro_rules! pair {
+                ($jj:expr) => {{
+                    let (a, c) = ct_butterfly_step(r[$jj] as u64, r[$jj + N / 2] as u64, z);
+                    let (b, d) =
+                        ct_butterfly_step(r[$jj + N / 4] as u64, r[$jj + 3 * (N / 4)] as u64, z);
+                    let (a, b) = ct_butterfly_step(a, b, z0);
+                    let (c, d) = ct_butterfly_step(c, d, z1);
+                    r[$jj] = a as u32;
+                    r[$jj + N / 4] = b as u32;
+                    r[$jj + N / 2] = c as u32;
+                    r[$jj + 3 * (N / 4)] = d as u32;
+                }};
+            }
+            pair!(j);
+            pair!(j + 1);
+            pair!(j + 2);
+            pair!(j + 3);
+            j += 4;
         }
     }
-    ntt_levels_after_first(r);
+    ntt_levels_from_64(r);
 }
 
-// Forward NTT, but the first level reads from `s2` (signed `i16` in
-// [-2047, 2047]) directly, applying the centered → canonical-mod-q
-// sign-fix (`v < 0 ? v + q : v`) on the fly. Eliminates the separate
-// sign-fix pass over s2_ntt that would otherwise precede the NTT.
-//
-// Output `r` is fully written by the first level (every j ∈ 0..N/2 writes
-// both r[j] and r[j+N/2]) — caller does NOT need to pre-zero `r`.
+// Forward NTT, fusing the first two levels (len=256 from signed `s2` with
+// sign-fix + len=128) into a single pass, followed by (64+32), (16+8), (4+2).
+// Output `r` is fully written by the first pass — caller does NOT need to
+// pre-zero `r`.
 pub fn ntt_main_levels_from_signed(r: &mut [u32; N], s2: &[i16; N]) {
-    let zeta = ZETAS[1] as u64;
+    let z = ZETAS[1] as u64;
+    let z0 = ZETAS[2] as u64;
+    let z1 = ZETAS[3] as u64;
     let mut j = 0;
-    while j < N / 2 {
-        unsafe { core::hint::assert_unchecked(j + 7 + N / 2 < N) };
-        macro_rules! sgn_ct_bf {
+    while j < N / 4 {
+        unsafe { core::hint::assert_unchecked(j + 3 + 3 * (N / 4) < N) };
+        macro_rules! pair {
             ($jj:expr) => {{
-                let (lo, hi) = sgn_ct_butterfly_step(s2[$jj], s2[$jj + N / 2], zeta);
-                r[$jj] = lo as u32;
-                r[$jj + N / 2] = hi as u32;
+                let (a, c) = sgn_ct_butterfly_step(s2[$jj], s2[$jj + N / 2], z);
+                let (b, d) = sgn_ct_butterfly_step(s2[$jj + N / 4], s2[$jj + 3 * (N / 4)], z);
+                let (a, b) = ct_butterfly_step(a, b, z0);
+                let (c, d) = ct_butterfly_step(c, d, z1);
+                r[$jj] = a as u32;
+                r[$jj + N / 4] = b as u32;
+                r[$jj + N / 2] = c as u32;
+                r[$jj + 3 * (N / 4)] = d as u32;
             }};
         }
-        sgn_ct_bf!(j);
-        sgn_ct_bf!(j + 1);
-        sgn_ct_bf!(j + 2);
-        sgn_ct_bf!(j + 3);
-        sgn_ct_bf!(j + 4);
-        sgn_ct_bf!(j + 5);
-        sgn_ct_bf!(j + 6);
-        sgn_ct_bf!(j + 7);
-        j += 8;
+        pair!(j);
+        pair!(j + 1);
+        pair!(j + 2);
+        pair!(j + 3);
+        j += 4;
     }
-    ntt_levels_after_first(r);
+    ntt_levels_from_64(r);
 }
 
 // Forward NTT level len=1, the final stage. Reads ZETAS starting at index N/2.
@@ -544,11 +581,11 @@ const fn inv_ntt_first_level(r: &mut [u32; N]) {
     }
 }
 
-// Inverse NTT levels len=2 through len=128, without 1/N scaling.
-// The input is already in post-len=1 state; the final len=256 level is
-// fused with norm accumulation in production.
-pub const fn inv_ntt_main_levels(r: &mut [u32; N]) {
-    // Two GS levels per group; the same lazy offsets and bounds apply.
+// Inverse NTT levels len=2 through len=64 (3 paired passes: 2+4, 8+16, 32+64),
+// without 1/N scaling. Production follows this directly with
+// `last_two_levels_fused_norm` (which fuses len=128, len=256, and L2 norm
+// accumulation in registers).
+pub const fn inv_ntt_six_levels(r: &mut [u32; N]) {
     macro_rules! layers {
         ($len:expr) => {{
             let mut k = N / (4 * $len);
@@ -589,35 +626,65 @@ pub const fn inv_ntt_main_levels(r: &mut [u32; N]) {
     layers!(2);
     layers!(8);
     layers!(32);
-    // The final len=256 layer remains fused with norm accumulation.
-    let mut len = 128;
-    while len < N / 2 {
-        let butts = N / (2 * len);
-        let k_base = butts;
-        let mut i = 0;
-        while i < butts {
-            let k = k_base + i;
-            let start = 2 * i * len;
-            unsafe { core::hint::assert_unchecked(start + 2 * len <= N) };
-            let zeta = INV_ZETAS[k] as u64;
-            let mut j = start;
-            let end = start + len;
-            while j < end {
-                unsafe { core::hint::assert_unchecked(j + 7 + len < N) };
-                gs_butterfly_lazy!(r, j, len, zeta);
-                gs_butterfly_lazy!(r, j + 1, len, zeta);
-                gs_butterfly_lazy!(r, j + 2, len, zeta);
-                gs_butterfly_lazy!(r, j + 3, len, zeta);
-                gs_butterfly_lazy!(r, j + 4, len, zeta);
-                gs_butterfly_lazy!(r, j + 5, len, zeta);
-                gs_butterfly_lazy!(r, j + 6, len, zeta);
-                gs_butterfly_lazy!(r, j + 7, len, zeta);
-                j += 8;
-            }
-            i += 1;
+}
+
+// Inverse NTT levels len=2 through len=128, without 1/N scaling.
+// Retained for standalone callers/tests; production uses `inv_ntt_six_levels`
+// + `last_two_levels_fused_norm`.
+#[cfg(test)]
+pub const fn inv_ntt_main_levels(r: &mut [u32; N]) {
+    inv_ntt_six_levels(r);
+    let len = 128;
+    let butts = N / (2 * len);
+    let k_base = butts;
+    let mut i = 0;
+    while i < butts {
+        let k = k_base + i;
+        let start = 2 * i * len;
+        unsafe { core::hint::assert_unchecked(start + 2 * len <= N) };
+        let zeta = INV_ZETAS[k] as u64;
+        let mut j = start;
+        let end = start + len;
+        while j < end {
+            unsafe { core::hint::assert_unchecked(j + 7 + len < N) };
+            gs_butterfly_lazy!(r, j, len, zeta);
+            gs_butterfly_lazy!(r, j + 1, len, zeta);
+            gs_butterfly_lazy!(r, j + 2, len, zeta);
+            gs_butterfly_lazy!(r, j + 3, len, zeta);
+            gs_butterfly_lazy!(r, j + 4, len, zeta);
+            gs_butterfly_lazy!(r, j + 5, len, zeta);
+            gs_butterfly_lazy!(r, j + 6, len, zeta);
+            gs_butterfly_lazy!(r, j + 7, len, zeta);
+            j += 8;
         }
-        len *= 2;
+        i += 1;
     }
+}
+
+/// Fused inverse-NTT last two levels (`len = 128` and `len = 256`) + L2-norm
+/// accumulation, given `s2_norm = Σ s2[i]²` pre-accumulated during signature
+/// decompression.
+///
+/// Eliminates the separate `len = 128` write/read pass over `buf` (512 u32
+/// stores + 512 u32 loads) and the 512 `i16` loads + sign extensions of `s2`.
+/// Every butterfly and norm term is bit-for-bit identical to running
+/// `len = 128` followed by `last_level_fused_norm`.
+pub fn last_two_levels_fused_norm(buf: &[u32; N], c: &[u16; N], s2_norm: u64, bound: u64) -> bool {
+    let z0 = INV_ZETAS[2] as u64;
+    let z1 = INV_ZETAS[3] as u64;
+    let z = INV_ZETAS[1] as u64;
+    let mut norm = s2_norm;
+    let mut j = 0;
+    while j < N / 4 {
+        unsafe { core::hint::assert_unchecked(j + 3 * (N / 4) < N) };
+        let (a, b) = gs_butterfly_lazy_step(buf[j] as u64, buf[j + N / 4] as u64, z0);
+        let (c0, d) =
+            gs_butterfly_lazy_step(buf[j + N / 2] as u64, buf[j + 3 * (N / 4)] as u64, z1);
+        norm += fused_norm_s1_step(a, c0, c[j], c[j + N / 2], z);
+        norm += fused_norm_s1_step(b, d, c[j + N / 4], c[j + 3 * (N / 4)], z);
+        j += 1;
+    }
+    norm <= bound
 }
 
 /// Inverse NTT's last level (len = N/2): single zeta, 256 butterflies. Split
@@ -642,44 +709,6 @@ pub const fn inv_ntt_last_level(r: &mut [u32; N]) {
         gs_butterfly_lazy!(r, j + 7, N / 2, zeta);
         j += 8;
     }
-}
-
-/// Fused inverse-NTT-last-level + L2-norm accumulation.
-///
-/// Replaces the `inv_ntt_last_level(buf); for i in 0..N { norm += ... }`
-/// sequence: the last GS butterfly's two outputs (positions `j` and
-/// `j + N/2`) are computed in registers and consumed directly to update the
-/// running norm, so `buf` is read but never re-written, and the norm loop's
-/// 512 buf reloads are gone.
-///
-/// Returns `true` iff the final L2 sum is ≤ `bound`. There is **no**
-/// per-iteration early-exit — the running norm is bounded above by
-/// `256 · (2·(Q/2)² + 2·2047²) ≈ 2.1·10¹⁰` which fits comfortably in u64,
-/// and the per-iter compare-and-branch was pure overhead on the success
-/// path (the only path the caller cares about).
-///
-/// The math is identical to the unfused path:
-///   raw = (c[i] + Q − buf[i]) mod Q
-///   |s1c| = min(raw, Q − raw)
-///   norm += |s1c|² + s2[i]²
-pub fn last_level_fused_norm(buf: &[u32; N], c: &[u16; N], s2: &[i16; N], bound: u64) -> bool {
-    let zeta = INV_ZETAS[1] as u64;
-    let mut norm: u64 = 0;
-    let mut j = 0;
-    while j < N / 2 {
-        unsafe { core::hint::assert_unchecked(j + N / 2 < N) };
-        norm += fused_norm_step(
-            buf[j],
-            buf[j + N / 2],
-            c[j],
-            c[j + N / 2],
-            s2[j],
-            s2[j + N / 2],
-            zeta,
-        );
-        j += 1;
-    }
-    norm <= bound
 }
 
 // Standalone full inverse NTT, only used by unit tests (the scalar-reference

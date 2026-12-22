@@ -43,3 +43,4 @@ import Falcon512.Norm            -- Per-element fused-norm primitives
 import Falcon512.Refinement      -- Per-element refinement lemmas for the six Rust optimisations
 import Falcon512.HashToPoint     -- 5·Q rejection bound is uniform-mod-Q (counting form)
 import Falcon512.Canonicality    -- Abstract byte-level codec canonicality (`serializeFalcon_injective`)
+import Falcon512.VerifyOpt       -- Buffered Golomb-Rice, 4-pass NTT, fused 128+256 norm, 7-byte pubkey decode

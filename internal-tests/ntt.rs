@@ -563,3 +563,65 @@ fn forward_ntt_levels_match_lean_model() {
     println!("largest lazy-t input seen: {worst} (bound {LAZY_T_INPUT_MAX})");
     assert!(worst <= LAZY_T_INPUT_MAX);
 }
+
+#[test]
+fn last_two_levels_fused_norm_matches_unfused_reference() {
+    let mut seed: u64 = 0xFA1C_0512_1280_2560;
+    let mut next = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let q = Q as u64;
+    let half_q = q / 2;
+
+    for _ in 0..32 {
+        // Generate post-len=64 inverse-NTT inputs bounded by 128*Q (worst-case lazy bound)
+        let mut buf = [0u32; N];
+        let mut c = [0u16; N];
+        let mut s2 = [0i16; N];
+        let mut s2_norm: u64 = 0;
+        for i in 0..N {
+            buf[i] = (next() % (128 * q)) as u32;
+            c[i] = (next() % (5 * q)) as u16;
+            let v = ((next() % 4095) as i64 - 2047) as i16;
+            s2[i] = v;
+            s2_norm += (v as i64 * v as i64) as u64;
+        }
+
+        // Reference: run len=128 + len=256 separately and compute exact mod-Q L2 norm
+        let mut buf_ref = buf;
+        // len=128 pass
+        for i in 0..2 {
+            let zeta = INV_ZETAS[2 + i] as u64;
+            let start = i * 256;
+            for j in start..start + 128 {
+                let (lo, hi) =
+                    gs_butterfly_lazy_step(buf_ref[j] as u64, buf_ref[j + 128] as u64, zeta);
+                buf_ref[j] = lo as u32;
+                buf_ref[j + 128] = hi as u32;
+            }
+        }
+        inv_ntt_last_level(&mut buf_ref);
+
+        let mut expected_norm = s2_norm;
+        for i in 0..N {
+            let raw = (c[i] as u64 % q + q - (buf_ref[i] as u64 % q)) % q;
+            let s1c = if raw > half_q { q - raw } else { raw };
+            expected_norm += s1c * s1c;
+        }
+
+        // Check exact boundary: accepted at expected_norm, rejected at expected_norm - 1
+        assert!(last_two_levels_fused_norm(&buf, &c, s2_norm, expected_norm));
+        if expected_norm > 0 {
+            assert!(!last_two_levels_fused_norm(
+                &buf,
+                &c,
+                s2_norm,
+                expected_norm - 1
+            ));
+        }
+    }
+}

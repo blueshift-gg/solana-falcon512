@@ -562,7 +562,10 @@ impl Falcon512Signature {
         // After it returns `true`, every slot has been written, so we can
         // treat the buffer as initialised.
         let s2_ref: &mut [i16; N] = unsafe { &mut *(s2_buf.as_mut_ptr() as *mut [i16; N]) };
-        if !codec::decompress_signature(comp, s2_ref) {
+        let Some(s2_norm) = codec::decompress_signature_with_norm(comp, s2_ref) else {
+            return false;
+        };
+        if s2_norm > L2_BOUND {
             return false;
         }
 
@@ -573,7 +576,7 @@ impl Falcon512Signature {
         let c_ref: &mut [u16; N] = unsafe { &mut *(c_buf.as_mut_ptr() as *mut [u16; N]) };
         codec::hash_to_point::<TURBO>(nonce, message, c_ref);
 
-        norm_check_with_prepared(&prepared.0, s2_ref, c_ref)
+        norm_check_with_prepared(&prepared.0, s2_ref, c_ref, s2_norm)
     }
 
     /// Verify against a raw pubkey. Decodes and runs the forward NTT on every
@@ -599,19 +602,22 @@ impl Falcon512Signature {
         let comp = &sig[1 + NONCE_LEN..];
 
         let mut s2 = [0i16; N];
-        if !codec::decompress_signature(comp, &mut s2) {
+        let Some(s2_norm) = codec::decompress_signature_with_norm(comp, &mut s2) else {
+            return false;
+        };
+        if s2_norm > L2_BOUND {
             return false;
         }
 
         let mut c = [0u16; N];
         codec::hash_to_point::<TURBO>(nonce, message, &mut c);
 
-        check_norm(&pk[1..], &s2, &c)
+        check_norm(&pk[1..], &s2, &c, s2_norm)
     }
 }
 
 #[inline(never)]
-fn check_norm(pk_data: &[u8], s2: &[i16; N], c: &[u16; N]) -> bool {
+fn check_norm(pk_data: &[u8], s2: &[i16; N], c: &[u16; N], s2_norm: u64) -> bool {
     let mut h_ntt = [0u32; N];
     if !codec::decode_pubkey_u32(pk_data, &mut h_ntt) {
         return false;
@@ -626,11 +632,16 @@ fn check_norm(pk_data: &[u8], s2: &[i16; N], c: &[u16; N]) -> bool {
     for (i, &slot) in h_ntt.iter().enumerate() {
         packed[i] = (slot as u64 * n_inv % q) as u16;
     }
-    norm_check_with_prepared(&packed, s2, c)
+    norm_check_with_prepared(&packed, s2, c, s2_norm)
 }
 
 #[inline(never)]
-fn norm_check_with_prepared(h_pk_ntt: &[u16; N], s2: &[i16; N], c: &[u16; N]) -> bool {
+fn norm_check_with_prepared(
+    h_pk_ntt: &[u16; N],
+    s2: &[i16; N],
+    c: &[u16; N],
+    s2_norm: u64,
+) -> bool {
     // Single working buffer that flows through three roles in sequence:
     //   1. NTT-main-levels output of s2     (after `ntt_main_levels_from_signed`)
     //   2. pointwise-mul + first-inv-level  (after `fused_last_fwd_mul_first_inv`)
@@ -649,8 +660,8 @@ fn norm_check_with_prepared(h_pk_ntt: &[u16; N], s2: &[i16; N], c: &[u16; N]) ->
     let buf: &mut [u32; N] = unsafe { &mut *(buf_uninit.as_mut_ptr() as *mut [u32; N]) };
     ntt::ntt_main_levels_from_signed(buf, s2);
     ntt::fused_last_fwd_mul_first_inv(buf, h_pk_ntt);
-    ntt::inv_ntt_main_levels(buf);
-    ntt::last_level_fused_norm(buf, c, s2, L2_BOUND)
+    ntt::inv_ntt_six_levels(buf);
+    ntt::last_two_levels_fused_norm(buf, c, s2_norm, L2_BOUND)
 }
 
 #[cfg(test)]

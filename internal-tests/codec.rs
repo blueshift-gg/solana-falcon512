@@ -873,3 +873,181 @@ fn accepted_input_equals_canonical_encoding() {
          {diff_decoded} decoded to a different s2"
     );
 }
+
+// ==================================================================
+// 5. Differential tests for 7-byte pubkey decoder & 32-bit buffered
+//    Golomb-Rice decompression + s2 norm accumulation.
+// ==================================================================
+
+fn ref_decode_pubkey_bytewise(buf: &[u8], h: &mut [u32; N]) -> bool {
+    if buf.len() < (N * 14) / 8 {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    let mut acc_len: u64 = 0;
+    let mut idx_in = 0usize;
+    let mut idx_out = 0usize;
+    while idx_out < N {
+        acc = (acc << 8) | buf[idx_in] as u64;
+        idx_in += 1;
+        acc_len += 8;
+        if acc_len >= 14 {
+            acc_len -= 14;
+            let w = ((acc >> acc_len) & 0x3FFF) as u32;
+            if w >= Q {
+                return false;
+            }
+            h[idx_out] = w;
+            idx_out += 1;
+        }
+    }
+    (acc & ((1u64 << acc_len) - 1)) == 0
+}
+
+fn ref_decompress_bitwise(buf: &[u8], s2: &mut [i16; N]) -> Option<u64> {
+    let mut acc: u64 = 0;
+    let mut acc_len: u64 = 0;
+    let mut idx_in = 0usize;
+    let mut norm: u64 = 0;
+    for u in s2.iter_mut().take(N) {
+        let v = decompress_one_coeff(buf, &mut acc, &mut acc_len, &mut idx_in)?;
+        *u = v;
+        let vi = v as i64;
+        norm += (vi * vi) as u64;
+    }
+    if (acc & ((1u64 << acc_len) - 1)) != 0 {
+        return None;
+    }
+    if buf[idx_in..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(norm)
+}
+
+#[test]
+fn decode_pubkey_block_matches_bytewise_reference() {
+    let mut rng = Rng::new(0xDEC0_DE14_5120_0001);
+    for case in 0..64u32 {
+        let mut coeffs = [0u32; N];
+        for (i, c) in coeffs.iter_mut().enumerate() {
+            *c = match case {
+                0 => 0,
+                1 => Q - 1,
+                2 => {
+                    if i == N - 1 {
+                        Q
+                    } else {
+                        Q - 1
+                    }
+                }
+                3 => {
+                    if i == N - 4 {
+                        Q
+                    } else {
+                        1234
+                    }
+                }
+                4 => {
+                    if i == 0 {
+                        0x3FFF
+                    } else {
+                        42
+                    }
+                }
+                _ => (rng.next_u64() % (Q as u64 + 16)) as u32,
+            };
+        }
+        // Pack 14-bit big-endian stream
+        let mut buf = [0u8; 896];
+        let mut w = BitWriter::new(&mut buf);
+        for &c in &coeffs {
+            w.push(c as u64, 14);
+        }
+        let mut h_fast = [0u32; N];
+        let mut h_ref = [0u32; N];
+        let ok_fast = decode_pubkey_u32(&buf, &mut h_fast);
+        let ok_ref = ref_decode_pubkey_bytewise(&buf, &mut h_ref);
+        assert_eq!(ok_fast, ok_ref, "case {case} acceptance mismatch");
+        if ok_fast {
+            assert_eq!(h_fast, h_ref, "case {case} output mismatch");
+        }
+    }
+    // Short buffer rejection
+    let short = [0u8; 895];
+    let mut h = [0u32; N];
+    assert!(!decode_pubkey_u32(&short, &mut h));
+}
+
+#[test]
+fn decompress_with_norm_matches_bitwise_reference() {
+    let mut rng = Rng::new(0x6010_B81C_E512_0002);
+    // Valid random polynomials + extremes + mutated tails/bits
+    for case in 0..64u32 {
+        let mut s2_orig = [0i16; N];
+        for (i, slot) in s2_orig.iter_mut().enumerate() {
+            *slot = match case {
+                0 => 0,
+                1 => {
+                    if i % 2 == 0 {
+                        127
+                    } else {
+                        -127
+                    }
+                }
+                2 => {
+                    if i == N - 1 {
+                        2047
+                    } else {
+                        0
+                    }
+                }
+                3 => {
+                    if i == N - 1 {
+                        -2047
+                    } else {
+                        128
+                    }
+                }
+                _ => {
+                    let mag = (rng.next_u64() % 450) as i16;
+                    if (rng.next_u64() & 1) != 0 { -mag } else { mag }
+                }
+            };
+        }
+        let mut buf = [0u8; 625];
+        if !ref_compress(&s2_orig, &mut buf) {
+            continue;
+        }
+        // Test clean buffer and several single-byte mutations (including tail padding)
+        for &mutate in &[None, Some(0usize), Some(300), Some(621), Some(624)] {
+            let mut test_buf = buf;
+            if let Some(pos) = mutate {
+                test_buf[pos] ^= 0x01;
+            }
+            let mut s2_fast = [0i16; N];
+            let mut s2_ref = [0i16; N];
+            let r_fast = decompress_signature_with_norm(&test_buf, &mut s2_fast);
+            let r_ref = ref_decompress_bitwise(&test_buf, &mut s2_ref);
+            assert_eq!(
+                r_fast, r_ref,
+                "case {case} mutate {mutate:?} norm/accept mismatch"
+            );
+            if r_fast.is_some() {
+                assert_eq!(
+                    s2_fast, s2_ref,
+                    "case {case} mutate {mutate:?} coeff mismatch"
+                );
+            }
+        }
+    }
+    // Truncated buffers of lengths 0..8
+    for len in 0..8usize {
+        let buf = [0x80u8; 8];
+        let mut s2_fast = [0i16; N];
+        let mut s2_ref = [0i16; N];
+        assert_eq!(
+            decompress_signature_with_norm(&buf[..len], &mut s2_fast),
+            ref_decompress_bitwise(&buf[..len], &mut s2_ref),
+        );
+    }
+}

@@ -177,6 +177,10 @@ platform-tools v1.56) and Mollusk 0.15.1, using the checked-in signatures,
 These are fixed-fixture measurements. Compute varies with message length,
 rejection sampling and invalid-signature rejection paths.
 
+### Budgeting for SHAKE256
+
+With SHAKE256, hash-to-point rejection sampling needs either 8 or 9 Keccak blocks (136-byte rate), depending on the signature's nonce and message. The extra block costs roughly 2,800 CUs, which accounts for most of the spread around the figure above: 174,931 CUs is the higher, 9-block case, and about 59% of signatures need 9 blocks. Budget for the higher figure rather than an average or the 8-block cost.
+
 ## Project layout
 
 - `src/` — verify library (`no_std`, rlib only). Zero non-essential deps.
